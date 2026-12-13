@@ -884,7 +884,7 @@ fn sync_covers(a: u32, b: u32) -> bool {
 fn access_covers(a: u32, b: u32) -> bool {
     a == b
         || (a == ACCESS_COMMON && b != ACCESS_NO_ACCESS)
-        || (a != ACCESS_NO_ACCESS && b != ACCESS_NO_ACCESS && a & b == b)
+        || (a != ACCESS_NO_ACCESS && b != ACCESS_NO_ACCESS && b != ACCESS_COMMON && a & b == b)
 }
 
 /// The union of two access masks for a merged barrier, or `None` when
@@ -973,19 +973,23 @@ fn dedup_globals_with(kept: &mut Vec<Global>, merge_enabled: bool) {
             }
         }
         // 2. Drop entries covered on both sync and both access slots by
-        //    another entry in the same call (exact duplicates keep the
-        //    first). Split entries are neither dropped nor coverers.
+        //    another entry in the same call. Equivalent expanded scopes
+        //    (even with different raw masks) retain their first entry.
+        //    Split entries are neither dropped nor coverers.
+        let covers = |a: Global, b: Global| {
+            sync_covers(a.sync[0], b.sync[0])
+                && sync_covers(a.sync[1], b.sync[1])
+                && access_covers(a.access[0], b.access[0])
+                && access_covers(a.access[1], b.access[1])
+        };
         kept.clear();
         for (i, &g) in merged.iter().enumerate() {
             let covered = !has_split(g)
                 && merged.iter().enumerate().any(|(j, &other)| {
                     i != j
-                        && !(g == other && i < j)
                         && !has_split(other)
-                        && sync_covers(other.sync[0], g.sync[0])
-                        && sync_covers(other.sync[1], g.sync[1])
-                        && access_covers(other.access[0], g.access[0])
-                        && access_covers(other.access[1], g.access[1])
+                        && covers(other, g)
+                        && (j < i || !covers(g, other))
                 });
             if !covered {
                 kept.push(g);
@@ -2231,6 +2235,8 @@ mod tests {
         assert!(access_covers(ACCESS_COMMON, ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE));
         assert!(access_covers(ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE));
         assert!(!access_covers(ACCESS_COMMON, ACCESS_NO_ACCESS));
+        assert!(!access_covers(ACCESS_SHADER_RESOURCE, ACCESS_COMMON));
+        assert!(!access_covers(ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE, ACCESS_COMMON));
         assert!(!access_covers(ACCESS_UNORDERED_ACCESS, ACCESS_NO_ACCESS));
         assert!(access_covers(ACCESS_NO_ACCESS, ACCESS_NO_ACCESS));
         assert!(!access_covers(ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS));
@@ -2298,6 +2304,34 @@ mod tests {
         let mut not_covered = vec![specific, half];
         dedup_globals_with(&mut not_covered, true);
         assert_eq!(not_covered, vec![specific, half]);
+    }
+
+    #[test]
+    fn dedup_globals_keeps_one_equivalent_expanded_scope() {
+        let a = Global { sync: [SYNC_DRAW, SYNC_DRAW], access: [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE] };
+        let b = Global {
+            sync: [SYNC_DRAW | SYNC_VERTEX_SHADING, SYNC_DRAW | SYNC_PIXEL_SHADING],
+            access: a.access,
+        };
+        for (first, second) in [(a, b), (b, a)] {
+            let mut kept = vec![first, second];
+            dedup_globals_with(&mut kept, true);
+            assert_eq!(kept, vec![first]);
+        }
+    }
+
+    #[test]
+    fn dedup_globals_does_not_replace_common_with_specific_access() {
+        let common = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_COMMON, ACCESS_COMMON] };
+        let specific = Global {
+            sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        for (first, second) in [(common, specific), (specific, common)] {
+            let mut kept = vec![first, second];
+            dedup_globals_with(&mut kept, true);
+            assert_eq!(kept, vec![first, second]);
+        }
     }
 
     #[test]
