@@ -232,12 +232,12 @@ pub(crate) struct Texture {
 pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 
 /// The title layouts in which the title writes a texture (target,
-/// unordered access, depth write, copy and resolve destination, the direct
-/// queue's of these): a list whose entry takes a texture to one names it
+/// unordered access, depth write, copy and resolve destination, including
+/// queue-specific variants): a list whose entry takes a texture to one names it
 /// as written for the order between the host queues
 /// (`crate::host::HostList::stated`).
 fn written_layout(layout: u32) -> bool {
-    matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23)
+    matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23 | 26 | 29)
 }
 
 /// One side of a title texture entry on the host: the layout, access and
@@ -1325,9 +1325,15 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
 /// Sanitizes an enhanced-barrier `D3D12_BARRIER_SYNC` mask for a
 /// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list (`LARP_ASYNC_COMPUTE=1`).
 fn compute_sync(sync: u32) -> u32 {
-    // Valid on COMPUTE: ALL, COMPUTE_SHADING, COPY, EXECUTE_INDIRECT,
-    // BUILD/COPY/EMIT_POSTBUILD_INFO RTAS, CLEAR_UAV, SPLIT.
-    const VALID: u32 = 0x1 | 0x80 | 0x200 | 0x800 | 0x80_0000 | 0x100_0000 | 0x200_0000 | 0x400_0000 | 0x8000_0000;
+    use windows::Win32::Graphics::Direct3D12::*;
+    const VALID: u32 = SYNC_ALL | SYNC_COMPUTE_SHADING | SYNC_COPY | SYNC_EXECUTE_INDIRECT
+        | SYNC_ALL_SHADING | SYNC_SPLIT
+        | D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0 as u32
+        | D3D12_BARRIER_SYNC_RAYTRACING.0 as u32
+        | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32
+        | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32
+        | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0 as u32
+        | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32;
     if sync == SYNC_NONE || sync == SYNC_ALL {
         return sync;
     }
@@ -1345,14 +1351,16 @@ fn compute_sync(sync: u32) -> u32 {
 /// Sanitizes one `(sync, access)` side of a global barrier for a
 /// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list (`LARP_ASYNC_COMPUTE=1`).
 fn compute_global_side(sync: u32, access: u32) -> (u32, u32) {
+    use windows::Win32::Graphics::Direct3D12::*;
     let sync = compute_sync(sync);
     if sync == SYNC_NONE || access == ACCESS_NO_ACCESS {
         return (sync, ACCESS_NO_ACCESS);
     }
-    // Valid on COMPUTE global barriers: COMMON(0), CONSTANT_BUFFER(0x2), UAV(0x10),
-    // SRV(0x80), INDIRECT_ARGUMENT(0x200), COPY_DEST(0x400), COPY_SOURCE(0x800),
-    // RTAS_READ(0x100000), RTAS_WRITE(0x200000).
-    const VALID: u32 = 0x2 | 0x10 | 0x80 | 0x200 | 0x400 | 0x800 | 0x10_0000 | 0x20_0000;
+    const VALID: u32 = ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE | ACCESS_INDIRECT_ARGUMENT
+        | ACCESS_COPY_DEST | ACCESS_COPY_SOURCE
+        | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0 as u32
+        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0 as u32
+        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0 as u32;
     if access == ACCESS_COMMON {
         return (sync, ACCESS_COMMON);
     }
@@ -1369,6 +1377,12 @@ fn compute_global_side(sync: u32, access: u32) -> (u32, u32) {
 /// Sanitizes an enhanced-barrier `D3D12_BARRIER_LAYOUT` value for a
 /// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list.
 fn compute_layout(layout: u32) -> u32 {
+    use windows::Win32::Graphics::Direct3D12::*;
+    // Both SDK ranges have six layouts in the same order, COMMON through COPY_DEST.
+    const DIRECT: u32 = D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON.0 as u32;
+    const DIRECT_END: u32 = D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_DEST.0 as u32;
+    const COMPUTE: u32 = D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON.0 as u32;
+    const COMPUTE_END: u32 = D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST.0 as u32;
     match layout {
         LAYOUT_UNDEFINED
         | LAYOUT_COMMON
@@ -1377,9 +1391,8 @@ fn compute_layout(layout: u32) -> u32 {
         | LAYOUT_SHADER_RESOURCE
         | LAYOUT_COPY_SOURCE
         | LAYOUT_COPY_DEST
-        | 24..=29 => layout,
-        // DIRECT_QUEUE_* (16..=21) -> COMPUTE_QUEUE_* (24..=29)
-        16..=21 => layout + 8,
+        | COMPUTE..=COMPUTE_END => layout,
+        DIRECT..=DIRECT_END => COMPUTE + (layout - DIRECT),
         // Graphics-only layouts (RENDER_TARGET, DEPTH_STENCIL_*, RESOLVE_*, etc.)
         _ => LAYOUT_COMMON,
     }
@@ -1389,6 +1402,7 @@ fn compute_layout(layout: u32) -> u32 {
 /// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list so every `(sync, access, layout)`
 /// combination satisfies D3D12 Enhanced Barrier validation rules (#206).
 fn compute_texture_side(sync: u32, access: u32, layout: u32) -> (u32, u32, u32) {
+    use windows::Win32::Graphics::Direct3D12::*;
     let layout = compute_layout(layout);
     if layout == LAYOUT_UNDEFINED {
         return (SYNC_NONE, ACCESS_NO_ACCESS, LAYOUT_UNDEFINED);
@@ -1398,16 +1412,19 @@ fn compute_texture_side(sync: u32, access: u32, layout: u32) -> (u32, u32, u32) 
         return (sync, ACCESS_NO_ACCESS, layout);
     }
     // Valid compute-queue texture accesses per layout.
-    let layout_mask = match layout {
-        LAYOUT_COMMON | 24 => ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE | ACCESS_COPY_DEST | ACCESS_COPY_SOURCE,
-        LAYOUT_GENERIC_READ | 27 => ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE,
-        LAYOUT_UNORDERED_ACCESS | 29 => ACCESS_UNORDERED_ACCESS,
-        LAYOUT_SHADER_RESOURCE | 28 => ACCESS_SHADER_RESOURCE,
-        LAYOUT_COPY_SOURCE | 25 => ACCESS_COPY_SOURCE,
-        LAYOUT_COPY_DEST | 26 => ACCESS_COPY_DEST,
+    let kind = D3D12_BARRIER_LAYOUT(layout as i32);
+    let reads = ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE;
+    let layout_mask = match kind {
+        D3D12_BARRIER_LAYOUT_COMMON => reads | ACCESS_COPY_DEST,
+        D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON => reads | ACCESS_COPY_DEST | ACCESS_UNORDERED_ACCESS,
+        D3D12_BARRIER_LAYOUT_GENERIC_READ | D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ => reads,
+        D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS | D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS => ACCESS_UNORDERED_ACCESS,
+        D3D12_BARRIER_LAYOUT_SHADER_RESOURCE | D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE => ACCESS_SHADER_RESOURCE,
+        D3D12_BARRIER_LAYOUT_COPY_SOURCE | D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE => ACCESS_COPY_SOURCE,
+        D3D12_BARRIER_LAYOUT_COPY_DEST | D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST => ACCESS_COPY_DEST,
         _ => 0,
     };
-    let is_common_layout = matches!(layout, LAYOUT_COMMON | 24);
+    let is_common_layout = matches!(kind, D3D12_BARRIER_LAYOUT_COMMON | D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON);
     if access == ACCESS_COMMON {
         return if is_common_layout {
             (sync, ACCESS_COMMON, layout)
@@ -2431,6 +2448,9 @@ mod tests {
 }
 
 #[cfg(test)]
+mod gpu_tests;
+
+#[cfg(test)]
 mod copy_source_layout_tests {
     use super::*;
 
@@ -2522,7 +2542,7 @@ mod copy_source_layout_tests {
         assert_eq!(u.sync, [SYNC_NONE, SYNC_COMPUTE_SHADING]);
         assert_eq!(u.access, [ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS]);
 
-        // DIRECT_QUEUE_GENERIC_READ (19) maps to COMPUTE_QUEUE_GENERIC_READ (27) and
+        // DIRECT_QUEUE_GENERIC_READ maps to COMPUTE_QUEUE_GENERIC_READ and
         // strips graphics-only access bits while keeping SHADER_RESOURCE.
         let d = sanitize_compute_texture(&Texture {
             sync: [0x10, SYNC_COPY],
@@ -2534,6 +2554,57 @@ mod copy_source_layout_tests {
         });
         assert_eq!(d.sync, [SYNC_COMPUTE_SHADING, SYNC_COPY]);
         assert_eq!(d.access, [ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST]);
-        assert_eq!(d.layout, [27, LAYOUT_COPY_DEST]);
+        use windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ;
+        assert_eq!(d.layout, [D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ.0 as u32, LAYOUT_COPY_DEST]);
+    }
+
+    #[test]
+    fn compute_queue_layouts_keep_their_sdk_access_classes() {
+        use windows::Win32::Graphics::Direct3D12::*;
+
+        let reads = ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE;
+        let all = reads | ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST;
+        for (direct, compute, access) in [
+            (D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON, D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON, all),
+            (D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ, D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ, reads),
+            (D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS),
+            (D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE),
+            (D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_SOURCE, D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE, ACCESS_COPY_SOURCE),
+            (D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_DEST, D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST, ACCESS_COPY_DEST),
+        ] {
+            for input in [direct, compute] {
+                let expected = (SYNC_ALL, access, compute.0 as u32);
+                assert_eq!(compute_texture_side(SYNC_ALL, all, input.0 as u32), expected, "{input:?}");
+                assert_eq!(compute_texture_side(SYNC_ALL, access, input.0 as u32), expected);
+                let writes = matches!(access, ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST);
+                assert_eq!(written_layout(input.0 as u32), writes);
+            }
+        }
+        assert_eq!(compute_texture_side(SYNC_ALL, all, LAYOUT_COMMON).1, reads | ACCESS_COPY_DEST);
+        for video in [D3D12_BARRIER_LAYOUT_VIDEO_ENCODE_READ, D3D12_BARRIER_LAYOUT_VIDEO_ENCODE_WRITE] {
+            assert_eq!(compute_layout(video.0 as u32), LAYOUT_COMMON);
+        }
+    }
+
+    #[test]
+    fn compute_barriers_preserve_rtas_and_clear_scopes() {
+        use windows::Win32::Graphics::Direct3D12::*;
+
+        let read = D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0 as u32;
+        let write = D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0 as u32;
+        let build = D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+        let trace = D3D12_BARRIER_SYNC_RAYTRACING.0 as u32;
+        let post = D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0 as u32;
+        let clear = D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32;
+        for (sync, access) in [(build, write), (trace, read), (post, read), (clear, ACCESS_UNORDERED_ACCESS)] {
+            assert_eq!(compute_global_side(sync, access), (sync, access));
+        }
+        for scope in [D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_NON_PIXEL_SHADING] {
+            let sync = scope.0 as u32 | SYNC_COPY;
+            assert_eq!(compute_sync(sync), sync);
+        }
+        for video in [D3D12_BARRIER_ACCESS_VIDEO_PROCESS_WRITE, D3D12_BARRIER_ACCESS_VIDEO_ENCODE_READ] {
+            assert_eq!(compute_global_side(SYNC_ALL, video.0 as u32), (SYNC_NONE, ACCESS_NO_ACCESS));
+        }
     }
 }
