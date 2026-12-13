@@ -109,6 +109,82 @@ fn sparse_unmap_waits_for_pending_copies() {
     assert!(unsafe { host.copy_fence.GetCompletedValue() } >= pending);
 }
 
+#[cfg(feature = "diagnostics")]
+#[test]
+#[ignore = "run in isolation with a D3D12 adapter and two host queues"]
+fn fence_observer_attributes_issued_waits_once() {
+    use crate::queues::*;
+
+    let host = host().expect("a D3D12 device with enhanced barriers");
+    println!("D3D12 adapter: {}", adapter_name(host));
+    let mut submitted = host.submitted.lock().unwrap();
+    let clock = host.card_clock().unwrap();
+    for (queue, why) in [
+        (GRAPHICS, WHY_TITLE),
+        (COMPUTE, WHY_SHARED),
+        (GRAPHICS, WHY_SEND),
+        (COMPUTE, WHY_UNTOLD),
+        (GRAPHICS, WHY_SETUP),
+    ] {
+        let producer = other(queue);
+        let gate = QueueGate::new(host, producer, Duration::from_secs(5));
+        let value = host.signal(&mut submitted, producer).unwrap();
+        let (count, us) = wait_sample(queue, why);
+        assert!(host.order(queue, value, why));
+        assert!(!host.order(queue, value, why), "duplicate wait was issued");
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while clock.state.lock().unwrap().held[queue].is_none() {
+            assert!(std::time::Instant::now() < deadline, "observer did not see the gate");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(gate.is_closed());
+        drop(gate);
+        wait_for_marker(&host.fences[producer], value);
+        while wait_sample(queue, why).1 == us {
+            assert!(std::time::Instant::now() < deadline, "observer lost the wait");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (issued, observed) = wait_sample(queue, why);
+        assert_eq!(issued, count + 1);
+        assert!(!host.order(queue, value, why), "completed wait was issued");
+        println!("{} reason {why}, one synthetic wait, {} us observed", name(queue), observed - us);
+    }
+
+    // The relay owns a separate fence. Repeating behind_fetch for the
+    // same mark must issue and observe just one wait on the compute queue.
+    let _order = QUEUE_ORDER.lock().unwrap();
+    let gate = QueueGate::new(host, GRAPHICS, Duration::from_secs(5));
+    let (count, us) = wait_sample(COMPUTE, WHY_FETCH);
+    // SAFETY: the queue and its fence live through the completion check.
+    let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    unsafe { host.queues[GRAPHICS].Signal(&fence, 1) }.unwrap();
+    let previous = RELAY_FETCH.lock().unwrap().replace(FetchMark {
+        fence: fence.clone(),
+        value: 1,
+        told: 0,
+    });
+    host.behind_fetch();
+    host.behind_fetch();
+    *RELAY_FETCH.lock().unwrap() = previous;
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    while !clock.state.lock().unwrap().waits[COMPUTE].is_empty() {
+        assert!(std::time::Instant::now() < deadline, "relay wait was not dequeued");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(10));
+    assert!(gate.is_closed());
+    drop(gate);
+    wait_for_marker(&fence, 1);
+    while wait_sample(COMPUTE, WHY_FETCH).1 == us {
+        assert!(std::time::Instant::now() < deadline, "observer lost the relay wait");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let (issued, observed) = wait_sample(COMPUTE, WHY_FETCH);
+    assert_eq!(issued, count + 1);
+    println!("compute relay, one synthetic wait, {} us observed", observed - us);
+}
+
 fn wait_for_marker(fence: &ID3D12Fence, value: u64) {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {

@@ -1323,6 +1323,30 @@ struct CardClock {
     waits: [std::sync::Condvar; 2],
 }
 
+/// A wait already issued to a host queue. Only diagnostics retain its
+/// cause and observe the relay's separate fence.
+struct ClockWait {
+    value: u64,
+    #[cfg(feature = "diagnostics")]
+    cause: WaitCause,
+}
+
+#[cfg(feature = "diagnostics")]
+enum WaitCause {
+    Host(usize),
+    Fetch(ID3D12Fence),
+}
+
+impl CardClock {
+    fn watch_wait(&self, queue: usize, wait: ClockWait) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let before = state.sent[queue];
+        state.waits[queue].push_back((before, wait));
+        drop(state);
+        self.waits[queue].notify_one();
+    }
+}
+
 /// [`CardClock`]'s state.
 struct ClockState {
     /// Signals sent so far on each queue's fence.
@@ -1334,8 +1358,8 @@ struct ClockState {
     none: Option<(std::time::Instant, u64)>,
     /// Per queue, the waits for the other queue put on it and not yet
     /// watched, oldest first: the signals sent on its fence before the
-    /// wait, and the value of the other queue's host fence it waits for.
-    waits: [std::collections::VecDeque<(u64, u64)>; 2],
+    /// wait, and the fence point it waits for.
+    waits: [std::collections::VecDeque<(u64, ClockWait)>; 2],
     /// Per queue, while it stands at a wait for the other queue (what was
     /// sent to it before the wait has run, the other has not reached the
     /// wait's value): since when.
@@ -1375,7 +1399,7 @@ fn card_clock_held(clock: &'static CardClock, queue: usize) {
     };
     let other = crate::queues::other(queue);
     loop {
-        let (before, value) = {
+        let (before, wait) = {
             let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
             let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
             loop {
@@ -1386,6 +1410,22 @@ fn card_clock_held(clock: &'static CardClock, queue: usize) {
             }
         };
         reached(&clock.fences[queue], before);
+        let value = wait.value;
+        #[cfg(feature = "diagnostics")]
+        let why = match wait.cause {
+            WaitCause::Host(why) => why,
+            // Observe the separate relay fence in FIFO order. Keep the existing
+            // overlap and host-fence totals limited to host-fence waits.
+            WaitCause::Fetch(fence) => {
+                // SAFETY: this observer owns a reference to the relay fence.
+                if unsafe { fence.GetCompletedValue() } < value {
+                    let since = std::time::Instant::now();
+                    reached(&fence, value);
+                    crate::queues::held(queue, crate::queues::WHY_FETCH, since.elapsed());
+                }
+                continue;
+            }
+        };
         // SAFETY: a plain query.
         if unsafe { clock.host[other].GetCompletedValue() } >= value {
             continue;
@@ -1398,7 +1438,10 @@ fn card_clock_held(clock: &'static CardClock, queue: usize) {
         reached(&clock.host[other], value);
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(since) = state.held[queue].take() {
-            CARD_CLOCK_US[4 + queue].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let elapsed = since.elapsed();
+            CARD_CLOCK_US[4 + queue].fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            crate::queues::held(queue, why, elapsed);
         }
         clock_both(&mut state);
     }
@@ -10195,11 +10238,11 @@ impl Host {
         // For the card's clock: the queue stands at this wait once what
         // was sent to it so far has run, until the other reaches `value`.
         if let Some(clock) = self.card_clock() {
-            let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-            let before = state.sent[queue];
-            state.waits[queue].push_back((before, value));
-            drop(state);
-            clock.waits[queue].notify_one();
+            clock.watch_wait(queue, ClockWait {
+                value,
+                #[cfg(feature = "diagnostics")]
+                cause: WaitCause::Host(why),
+            });
         }
         true
     }
@@ -10550,8 +10593,8 @@ impl Host {
     /// the card has not run it: a wait on the relay's own fence. Called
     /// with [`QUEUE_ORDER`] held up to the lists' `ExecuteCommandLists`, so
     /// that a fetch is either behind them (it waits for every compute flight
-    /// sent before it) or ahead of them. (Not in the card's clock's waits:
-    /// the compute queue counts as running while it stands there.)
+    /// sent before it) or ahead of them. Diagnostics observe this wait
+    /// separately from the clock's host-fence totals.
     fn behind_fetch(&self) {
         let mark = {
             let mut mark = RELAY_FETCH.lock().unwrap_or_else(|e| e.into_inner());
@@ -10575,6 +10618,10 @@ impl Host {
         }
         crate::queues::waited(crate::queues::COMPUTE, crate::queues::WHY_FETCH);
         crate::cardzones::behind(crate::queues::COMPUTE, crate::cardzones::WAIT_FETCH);
+        #[cfg(feature = "diagnostics")]
+        if let Some(clock) = self.card_clock() {
+            clock.watch_wait(crate::queues::COMPUTE, ClockWait { value, cause: WaitCause::Fetch(fence) });
+        }
     }
 
     /// A queue's submission with [`late`]: the host lists `lists`, taken
@@ -17997,6 +18044,44 @@ mod lazy_touch_and_submit_tests {
             linear_push_declared(&mut linear_fuzz, key, range);
         }
         assert_eq!(fast_fuzz, linear_fuzz);
+    }
+
+    #[test]
+    fn cross_queue_dependencies_cover_ranges_rt_and_unknown_flights() {
+        let mut a = Touch::default();
+        let mut b = Touch::default();
+        a.writes.insert(7, TouchRanges::One((16, 32)));
+        b.reads.insert(7, TouchRanges::One((32, 48)));
+        assert!(!meet(&a, &b).order);
+        b.reads.insert(7, TouchRanges::One((31, 48)));
+        assert!(meet(&a, &b).ranges && meet(&b, &a).ranges);
+        b.reads.clear();
+        a.rt_read = true;
+        b.rt_read = true;
+        assert!(!meet(&a, &b).order);
+        b.rt_write = true;
+        assert!(meet(&a, &b).order && meet(&b, &a).order);
+        let flights = [(5, Some(&b)), (7, None)];
+        assert_eq!(across(crate::queues::GRAPHICS, &a, &flights, 0, 0), (7, None));
+    }
+
+    #[test]
+    fn cross_queue_copyback_respects_marks_and_prior_waits() {
+        let mut work = Touch::default();
+        let mut prior = Touch { from: 4, ..Touch::default() };
+        prior.textures.insert(11, TexUse { write: true, bracket: true });
+        let flights = [(8, Some(&prior))];
+        let needs = |work: &Touch, waited, floor| across(crate::queues::COMPUTE, work, &flights, waited, floor);
+        // A title wait inside the flight does not cover its trailing copyback.
+        assert_eq!(needs(&work, 0, 4), (0, None));
+        assert_eq!(needs(&work, 0, 5), (0, Some((8, [0, 1]))));
+        assert_eq!(needs(&work, 8, 5), (0, None));
+        // A named texture is a known dependency. An untracked bindless read
+        // of a different bracketed texture still requires the newest flight.
+        work.textures.insert(11, TexUse { write: false, bracket: false });
+        assert_eq!(needs(&work, 0, 5), (8, None));
+        work.textures.insert(22, TexUse { write: false, bracket: true });
+        assert_eq!(needs(&work, 0, 5), (8, Some((8, [1, 0]))));
     }
 
     #[test]

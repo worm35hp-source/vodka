@@ -192,6 +192,58 @@ const WHYS: usize = 6;
 #[cfg(feature = "diagnostics")]
 static COUNTS: [[std::sync::atomic::AtomicU64; 3 + WHYS]; 2] =
     [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3 + WHYS] }; 2];
+/// Wall time seen by the existing fence observer, in microseconds per
+/// waiting queue and reason. A wait already satisfied when sampled
+/// contributes zero. Counts are taken at issue, times at completion, so
+/// a long wait may span two reporting intervals.
+#[cfg(feature = "diagnostics")]
+#[derive(Default)]
+struct HeldTimes([[std::sync::atomic::AtomicU64; WHYS]; 2]);
+
+#[cfg(feature = "diagnostics")]
+impl HeldTimes {
+    fn add(&self, queue: usize, why: usize, elapsed: std::time::Duration) {
+        self.0[queue][why].fetch_add(elapsed.as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn take_ms(&self, frames: f64) -> [[f64; WHYS]; 2] {
+        self.0.each_ref().map(|q| {
+            q.each_ref().map(|us| us.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0 / frames)
+        })
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+static HELD: HeldTimes = HeldTimes([const { [const { std::sync::atomic::AtomicU64::new(0) }; WHYS] }; 2]);
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn held(queue: usize, why: usize, elapsed: std::time::Duration) {
+    HELD.add(queue, why, elapsed);
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+pub(crate) fn wait_sample(queue: usize, why: usize) -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (COUNTS[queue][3 + why].load(Relaxed), HELD.0[queue][why].load(Relaxed))
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+#[test]
+fn observed_waits_preserve_queue_reason_and_reporting_interval() {
+    use std::time::Duration;
+    let times = HeldTimes::default();
+    times.add(GRAPHICS, WHY_SHARED, Duration::from_micros(500));
+    times.add(GRAPHICS, WHY_SHARED, Duration::from_micros(1500));
+    times.add(COMPUTE, WHY_SHARED, Duration::from_millis(6));
+    times.add(COMPUTE, WHY_FETCH, Duration::from_millis(1));
+    let mut expected = [[0.0; WHYS]; 2];
+    expected[GRAPHICS][WHY_SHARED] = 1.0;
+    expected[COMPUTE][WHY_SHARED] = 3.0;
+    expected[COMPUTE][WHY_FETCH] = 0.5;
+    assert_eq!(times.take_ms(2.0), expected);
+    assert_eq!(times.take_ms(1.0), [[0.0; WHYS]; 2]);
+}
+
 /// Diagnostics, since the last report, per host queue: of the submissions
 /// that were told to wait for [`WHY_UNTOLD`] by them, the textures
 /// `crate::host`'s `untold` found in the submissions, and those its
@@ -419,6 +471,23 @@ pub(crate) fn line(frames: f64) {
     let r = REPEATS.each_ref().map(|q| q.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames));
     let (g, k) = (&c[GRAPHICS], &c[COMPUTE]);
     let why = |q: &[f64; 3 + WHYS], why: usize| q[3 + why];
+    let held = HELD.take_ms(frames);
+    for queue in [GRAPHICS, COMPUTE] {
+        let q = &c[queue];
+        let ms = &held[queue];
+        tracing::debug!(
+            "queue wait estimates per frame (issued count / observed ms), {} over {frames:.0} frames: \
+             WHY_TITLE {:.3}/{:.3}, WHY_SHARED {:.3}/{:.3}, WHY_SEND {:.3}/{:.3}, \
+             WHY_UNTOLD {:.3}/{:.3}, WHY_SETUP {:.3}/{:.3}, WHY_FETCH {:.3}/{:.3}",
+            name(queue),
+            why(q, WHY_TITLE), ms[WHY_TITLE],
+            why(q, WHY_SHARED), ms[WHY_SHARED],
+            why(q, WHY_SEND), ms[WHY_SEND],
+            why(q, WHY_UNTOLD), ms[WHY_UNTOLD],
+            why(q, WHY_SETUP), ms[WHY_SETUP],
+            why(q, WHY_FETCH), ms[WHY_FETCH],
+        );
+    }
     let t = UNTOLD.each_ref().map(|q| q.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames));
     let sends = UNTOLD_SENDS.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames);
     let untold = |q: usize| {
