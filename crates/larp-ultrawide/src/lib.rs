@@ -57,7 +57,7 @@ pub fn start(dir: PathBuf, game_dir: Option<PathBuf>) -> Started {
 /// [`start`] uses VODKA's pools where they cover the ini settings. With
 /// an explicit `custom` size, always use VODKA's pools and apply only
 /// the resolution, aspect and UI patches at that size, for VODKA's own
-/// Resolution option asking for a size the title does not list (3440x1440 or 16:10).
+/// Resolution option asking for a size the title does not list.
 /// `uw-options.ini` is then neither read nor made, and the back-buffer
 /// block, the render-target heaps and the page pool are left to VODKA
 /// ([`options::Options::hosted`]).

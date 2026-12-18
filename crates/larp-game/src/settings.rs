@@ -474,10 +474,9 @@ pub const SETTINGS: &[Setting] = &[
         // becomes a listed one there, while the frame resets take the
         // setting as it is). rdev_init makes the window and the back
         // buffers at the config's size, once; nothing makes the back
-        // buffers again for a changed size. For unlisted sizes (16:10
-        // and 3440x1440), `apps/larp` starts `larp-ultrawide`'s any-resolution
-        // patches for them, which put the size in the list and give the
-        // camera, the UI and the render pools its aspect.
+        // buffers again for a changed size. For unlisted sizes `apps/larp`
+        // starts `larp-ultrawide`'s any-resolution patches, which put the
+        // size in the list and account for it in the camera, UI and render pools.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
             c("3840x2400", size(3840, 2400)),
@@ -485,6 +484,7 @@ pub const SETTINGS: &[Setting] = &[
             c("3440x1440", size(3440, 1440)),
             c("2560x1600", size(2560, 1600)),
             c("2560x1440", size(2560, 1440)),
+            c("2560x1080", size(2560, 1080)),
             c("1920x1200", size(1920, 1200)),
             c("1920x1080", size(1920, 1080)),
             c("1680x1050", size(1680, 1050)),
@@ -1126,7 +1126,7 @@ mod tests {
             assert_eq!(output_choice(&c.text.to_uppercase()), Some((w, h)));
             // Only offer unlisted sizes covered by the hosted patches.
             if !title_lists(w, h) {
-                assert!(w * 10 == h * 16 || (w, h) == (3440, 1440), "{w}x{h}");
+                assert!(w * 10 == h * 16 || matches!((w, h), (3440, 1440) | (2560, 1080)), "{w}x{h}");
                 assert!((640..=7680).contains(&w) && (360..=4320).contains(&h));
             }
         }
@@ -1141,14 +1141,18 @@ mod tests {
     }
 
     #[test]
-    fn ultrawide_preset_requests_the_any_resolution_patches_at_launch() {
+    fn ultrawide_presets_request_the_any_resolution_patches_at_launch() {
         let def = SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
         assert!(def.at_launch());
         assert_eq!(def.env, Some("LARP_RESOLUTION"));
-        let (w, h) = output_choice(" 3440X1440 ").unwrap();
-        assert_eq!((w, h), (3440, 1440));
-        assert!(!title_lists(w, h));
-        assert_eq!(ui_plane(w, h), (5160, 2160));
+        for (text, output, ui) in [
+            (" 3440X1440 ", (3440, 1440), (5160, 2160)),
+            (" 2560X1080 ", (2560, 1080), (5120, 2160)),
+        ] {
+            assert_eq!(output_choice(text), Some(output));
+            assert!(!title_lists(output.0, output.1));
+            assert_eq!(ui_plane(output.0, output.1), ui);
+        }
     }
 
     #[test]

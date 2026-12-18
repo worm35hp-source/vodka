@@ -127,6 +127,37 @@ fn default_play_command() {
 }
 
 #[test]
+fn ultrawide_1080p_selection_survives_reload_and_reaches_the_runtime() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut config = fixture(root);
+    config.launch.resolution = "2560x1080".into();
+    config.launch.prepare_mode = "balanced".into();
+    config.save(root).unwrap();
+    let config = Config::load(root).unwrap();
+
+    let definitions = to_value(crate::settings::definitions()).unwrap();
+    assert!(definitions.as_array().unwrap().iter().any(|def| {
+        def["key"] == "resolution"
+            && def["launchOnly"] == true
+            && def["choices"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("2560x1080"))
+    }));
+    for kind in [Kind::Play, Kind::Shaders] {
+        let child = action(&config, root, kind, false);
+        for (key, value) in [("LARP_RESOLUTION", "2560x1080"), ("LARP_ULTRAWIDE", "0")] {
+            let actual = child
+                .get_envs()
+                .find(|(name, _)| *name == key)
+                .and_then(|(_, val)| val);
+            assert_eq!(actual, Some(value.as_ref()), "{key}");
+        }
+    }
+}
+
+#[test]
 fn configured_play_and_balanced_have_distinct_environment_contracts() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
